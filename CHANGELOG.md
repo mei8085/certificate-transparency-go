@@ -2,6 +2,7 @@
 
 ## HEAD
 
+* Add `loglist3.LogList.Explain` to explain per-shard log eligibility for a certificate, with Eligible/Ineligible/Unknown verdicts and prioritised exclusion reasons covering log status, temporal interval and trust roots
 * Bump trillian to v1.8.0, and drop tracing support by @phbnf
 * Fix `tls.Unmarshal` decoding a `Uint24` field from the start of the buffer instead of the field's offset by @robstradling
 * Switch Ed25519 import from deprecated `golang.org/x/crypto/ed25519` to stdlib `crypto/ed25519` by @JasonPowr
