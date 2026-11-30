@@ -15,12 +15,17 @@
 package x509util_test
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/pem"
+	"math/big"
 	"testing"
+	"time"
 
 	"github.com/google/certificate-transparency-go/x509"
+	"github.com/google/certificate-transparency-go/x509/pkix"
 	"github.com/google/certificate-transparency-go/x509util"
 )
 
@@ -153,4 +158,142 @@ func parsePEM(t *testing.T, pemCert string) *x509.Certificate {
 		t.Fatalf("Failed to parse PEM certificate: %v", err)
 	}
 	return cert
+}
+
+func TestAddCertOutcome(t *testing.T) {
+	pool := x509util.NewPEMCertPool()
+	cert := parsePEM(t, pemCACert)
+
+	if !pool.AddCert(cert) {
+		t.Error("AddCert(new cert) = false, want true")
+	}
+	if pool.AddCert(cert) {
+		t.Error("AddCert(same cert again) = true, want false")
+	}
+	// A fresh parse of the same DER bytes is still the same trust anchor.
+	if pool.AddCert(parsePEM(t, pemCACert)) {
+		t.Error("AddCert(re-parsed duplicate) = true, want false")
+	}
+
+	if got, want := len(pool.RawCertificates()), 1; got != want {
+		t.Errorf("len(pool.RawCertificates()) = %d, want %d", got, want)
+	}
+	if got, want := len(pool.Subjects()), 1; got != want {
+		t.Errorf("len(pool.Subjects()) = %d, want %d", got, want)
+	}
+}
+
+func TestRepeatedImportKeepsSetStable(t *testing.T) {
+	pool := x509util.NewPEMCertPool()
+
+	// Importing the same batch repeatedly must not grow or change the set.
+	for i := 0; i < 3; i++ {
+		if !pool.AppendCertsFromPEM([]byte(pemCACertMultiple)) {
+			t.Fatalf("AppendCertsFromPEM() iteration %d = false, want true", i)
+		}
+		if got, want := len(pool.RawCertificates()), 2; got != want {
+			t.Fatalf("iteration %d: len(pool.RawCertificates()) = %d, want %d", i, got, want)
+		}
+		if got, want := len(pool.Subjects()), 2; got != want {
+			t.Fatalf("iteration %d: len(pool.Subjects()) = %d, want %d", i, got, want)
+		}
+	}
+
+	// A batch mixing already-known and new material imports only the new cert.
+	if !pool.AppendCertsFromPEM([]byte(pemCACertMultiple + pemFakeCACert)) {
+		t.Fatal("AppendCertsFromPEM(mixed batch) = false, want true")
+	}
+	if got, want := len(pool.RawCertificates()), 3; got != want {
+		t.Fatalf("len(pool.RawCertificates()) = %d, want %d", got, want)
+	}
+	if got, want := len(pool.Subjects()), 3; got != want {
+		t.Fatalf("len(pool.Subjects()) = %d, want %d", got, want)
+	}
+
+	// The set usable for filtering (Included / CertPool) and the exported
+	// root list (RawCertificates) must describe the same certificates.
+	for _, c := range pool.RawCertificates() {
+		if !pool.Included(c) {
+			t.Errorf("exported root %q is not Included()", c.Subject)
+		}
+	}
+	if !pool.Included(parsePEM(t, pemFakeCACert)) {
+		t.Error("pool.Included(pemFakeCACert) = false, want true")
+	}
+}
+
+func TestRejectedMaterialNotImported(t *testing.T) {
+	cert := parsePEM(t, pemCACert)
+	spkiFP := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+
+	pool, err := x509util.NewPEMCertPoolWithRejectedFingerprints([]string{hex.EncodeToString(spkiFP[:])})
+	if err != nil {
+		t.Fatalf("NewPEMCertPoolWithRejectedFingerprints() = %v", err)
+	}
+
+	// A batch containing only rejected material is not a successful import
+	// and leaves the pool empty.
+	if pool.AppendCertsFromPEM([]byte(pemCACert)) {
+		t.Error("AppendCertsFromPEM(rejected only) = true, want false")
+	}
+	if got := len(pool.RawCertificates()); got != 0 {
+		t.Errorf("len(pool.RawCertificates()) = %d, want 0", got)
+	}
+
+	// In a mixed batch the valid certs are imported and the rejected ones
+	// are not; pemCACertMultiple holds pemCACert plus one intermediate.
+	if !pool.AppendCertsFromPEM([]byte(pemCACertMultiple)) {
+		t.Error("AppendCertsFromPEM(mixed) = false, want true")
+	}
+	if got, want := len(pool.RawCertificates()), 1; got != want {
+		t.Errorf("len(pool.RawCertificates()) = %d, want %d", got, want)
+	}
+	if pool.Included(cert) {
+		t.Error("pool.Included(rejected cert) = true, want false")
+	}
+	if got, want := len(pool.Subjects()), 1; got != want {
+		t.Errorf("len(pool.Subjects()) = %d, want %d", got, want)
+	}
+}
+
+func TestSameSubjectNameDistinctAnchors(t *testing.T) {
+	// Two certificates sharing a Subject name but not a key are distinct
+	// trust anchors and must both be retained.
+	name := pkix.Name{CommonName: "Same Name CA", Organization: []string{"Test"}}
+	makeCert := func(serial int64) *x509.Certificate {
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatalf("GenerateKey() = %v", err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(serial),
+			Subject:               name,
+			NotBefore:             time.Now(),
+			NotAfter:              time.Now().Add(time.Hour),
+			IsCA:                  true,
+			KeyUsage:              x509.KeyUsageCertSign,
+			BasicConstraintsValid: true,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			t.Fatalf("CreateCertificate() = %v", err)
+		}
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatalf("ParseCertificate() = %v", err)
+		}
+		return cert
+	}
+
+	pool := x509util.NewPEMCertPool()
+	cert1, cert2 := makeCert(1), makeCert(2)
+	if !pool.AddCert(cert1) || !pool.AddCert(cert2) {
+		t.Fatal("AddCert() = false for same-name distinct certs, want true for both")
+	}
+	if got, want := len(pool.RawCertificates()), 2; got != want {
+		t.Errorf("len(pool.RawCertificates()) = %d, want %d", got, want)
+	}
+	if !pool.Included(cert1) || !pool.Included(cert2) {
+		t.Error("pool.Included() = false for a same-name cert, want true for both")
+	}
 }

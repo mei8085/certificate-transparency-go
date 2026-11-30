@@ -18,7 +18,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"os"
 
@@ -33,17 +32,31 @@ const pemCertificateBlockType string = "CERTIFICATE"
 // raw certs, which we need to serve get-roots request and has stricter handling on loading
 // certs into the pool. CertPool ignores errors if at least one cert loads correctly but
 // PEMCertPool requires all certs to load.
+//
+// Certificates are identified by the SHA-256 fingerprint of their raw DER
+// encoding, i.e. by their cryptographic identity: two certificates that merely
+// share a Subject name are distinct trust anchors and are stored separately,
+// while byte-identical certificates are stored only once no matter how many
+// times they are imported. All views of the pool (the underlying CertPool used
+// for chain validation, and the raw certificate list served to clients) are
+// updated atomically, so they always describe the same set of certificates.
 type PEMCertPool struct {
-	// maps from sha-256 to certificate, used for dup detection
-	fingerprintToCertMap map[[sha256.Size]byte]x509.Certificate
-	rawCerts             []*x509.Certificate
-	certPool             *x509.CertPool
+	// fingerprints holds the SHA-256 fingerprints of the raw DER of every
+	// certificate in the pool, used for dup detection.
+	fingerprints map[[sha256.Size]byte]struct{}
+	rawCerts     []*x509.Certificate
+	certPool     *x509.CertPool
+	// rejectedFingerprints holds SHA-256 fingerprints of SubjectPublicKeyInfo
+	// values that the pool refuses to accept.
 	rejectedFingerprints map[[sha256.Size]byte]struct{}
 }
 
 // NewPEMCertPool creates a new, empty, instance of PEMCertPool.
 func NewPEMCertPool() *PEMCertPool {
-	return &PEMCertPool{fingerprintToCertMap: make(map[[sha256.Size]byte]x509.Certificate), certPool: x509.NewCertPool()}
+	return &PEMCertPool{
+		fingerprints: make(map[[sha256.Size]byte]struct{}),
+		certPool:     x509.NewCertPool(),
+	}
 }
 
 // NewPEMCertPoolWithRejectedFingerprints creates a new, empty, instance of PEMCertPool.
@@ -63,43 +76,57 @@ func NewPEMCertPoolWithRejectedFingerprints(rejectedFingerprints []string) (*PEM
 		copy(fingerprint[:], b)
 		rejected[fingerprint] = struct{}{}
 	}
-	return &PEMCertPool{
-		fingerprintToCertMap: make(map[[sha256.Size]byte]x509.Certificate),
-		certPool:             x509.NewCertPool(),
-		rejectedFingerprints: rejected,
-	}, nil
+	pool := NewPEMCertPool()
+	pool.rejectedFingerprints = rejected
+	return pool, nil
 }
 
-// AddCert adds a certificate to a pool. Uses fingerprint to weed out duplicates.
-// cert must not be nil.
-func (p *PEMCertPool) AddCert(cert *x509.Certificate) {
+// AddCert adds a certificate to a pool, unless the certificate is rejected by
+// the pool's SubjectPublicKeyInfo rejection policy or a byte-identical
+// certificate is already present. Certificates are deduplicated by the SHA-256
+// fingerprint of their raw DER encoding, so distinct certificates that happen
+// to share a Subject name are all retained. cert must not be nil.
+//
+// It returns true if the certificate was newly added to the pool, and false if
+// it was rejected or already present; in both false cases the pool is left
+// unchanged.
+func (p *PEMCertPool) AddCert(cert *x509.Certificate) bool {
 	if len(p.rejectedFingerprints) > 0 {
 		spkiFingerprint := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
 		if _, exists := p.rejectedFingerprints[spkiFingerprint]; exists {
-			klog.Warningf("Rejecting certificate with SPKI fingerprint %x", spkiFingerprint)
-			return
+			klog.Warningf("Rejecting certificate %q with SPKI fingerprint %x", cert.Subject, spkiFingerprint)
+			return false
 		}
 	}
 	fingerprint := sha256.Sum256(cert.Raw)
-	_, ok := p.fingerprintToCertMap[fingerprint]
-
-	if !ok {
-		p.fingerprintToCertMap[fingerprint] = *cert
-		p.certPool.AddCert(cert)
-		p.rawCerts = append(p.rawCerts, cert)
+	if _, exists := p.fingerprints[fingerprint]; exists {
+		return false
 	}
+
+	p.fingerprints[fingerprint] = struct{}{}
+	p.certPool.AddCert(cert)
+	p.rawCerts = append(p.rawCerts, cert)
+	return true
 }
 
 // Included indicates whether the given cert is included in the pool.
 func (p *PEMCertPool) Included(cert *x509.Certificate) bool {
 	fingerprint := sha256.Sum256(cert.Raw)
-	_, ok := p.fingerprintToCertMap[fingerprint]
+	_, ok := p.fingerprints[fingerprint]
 	return ok
 }
 
 // AppendCertsFromPEM adds certs to the pool from a byte slice assumed to contain PEM encoded data.
-// Skips over non certificate blocks in the data. Returns true if all certificates in the
-// data were parsed and added to the pool successfully and at least one certificate was found.
+// Skips over non certificate blocks in the data. Certificates already present in
+// the pool are recognized by their raw DER fingerprint and skipped without
+// re-parsing, so re-importing an overlapping batch does not repeat parsing or
+// storage work. Certificates refused by the pool's rejection policy are not
+// added and do not count towards a successful import.
+//
+// Returns true if at least one certificate in the data is represented in the
+// pool (newly added or already present) and no certificate failed to parse.
+// Returns false as soon as a certificate fails to parse; certificates imported
+// before that point remain in the pool.
 func (p *PEMCertPool) AppendCertsFromPEM(pemCerts []byte) (ok bool) {
 	for len(pemCerts) > 0 {
 		var block *pem.Block
@@ -111,13 +138,22 @@ func (p *PEMCertPool) AppendCertsFromPEM(pemCerts []byte) (ok bool) {
 			continue
 		}
 
+		// The raw DER encoding is the certificate's cryptographic identity;
+		// if it is already in the pool there is nothing to do.
+		fingerprint := sha256.Sum256(block.Bytes)
+		if _, exists := p.fingerprints[fingerprint]; exists {
+			ok = true
+			continue
+		}
+
 		cert, err := x509.ParseCertificate(block.Bytes)
 		if x509.IsFatal(err) {
 			return false
 		}
 
-		p.AddCert(cert)
-		ok = true
+		if p.AddCert(cert) {
+			ok = true
+		}
 	}
 
 	return
@@ -127,11 +163,11 @@ func (p *PEMCertPool) AppendCertsFromPEM(pemCerts []byte) (ok bool) {
 func (p *PEMCertPool) AppendCertsFromPEMFile(pemFile string) error {
 	pemData, err := os.ReadFile(pemFile)
 	if err != nil {
-		return fmt.Errorf("failed to load PEM certs file: %v", err)
+		return fmt.Errorf("failed to load PEM certs file %q: %v", pemFile, err)
 	}
 
 	if !p.AppendCertsFromPEM(pemData) {
-		return errors.New("failed to parse PEM certs file")
+		return fmt.Errorf("failed to parse PEM certs file %q: no certificate could be added to the pool", pemFile)
 	}
 	return nil
 }
