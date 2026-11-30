@@ -2,6 +2,7 @@
 
 ## HEAD
 
+* Added an `audit` package with an `STHObserver` that caches the latest authenticated signed tree head for a log and retains the complete evidence of the first detected tree-head conflict (two validly signed STHs with the same tree size but different root hashes), classifying observations as new, growth, earlier, equal, or conflict
 * Bump trillian to v1.8.0, and drop tracing support by @phbnf
 * Fix `tls.Unmarshal` decoding a `Uint24` field from the start of the buffer instead of the field's offset by @robstradling
 * Switch Ed25519 import from deprecated `golang.org/x/crypto/ed25519` to stdlib `crypto/ed25519` by @JasonPowr
